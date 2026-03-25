@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type Device struct {
@@ -29,15 +31,28 @@ type Device struct {
 
 func main() {
 	verbose := false
+	tailMode := false
 	for _, arg := range os.Args[1:] {
 		if arg == "-v" || arg == "--verbose" {
 			verbose = true
 		}
+		if arg == "-t" || arg == "--tail" {
+			tailMode = true
+		}
 		if arg == "-h" || arg == "--help" {
-			fmt.Println("Usage: lsusb-mac [-v|--verbose]")
+			fmt.Println("Usage: lsusb-mac [-v|--verbose] [-t|--tail]")
 			fmt.Println("  -v, --verbose  Show additional device details")
+			fmt.Println("  -t, --tail     Stream live USB/Thunderbolt kernel logs")
 			os.Exit(0)
 		}
+	}
+
+	if tailMode {
+		if err := tailLogs(verbose); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	// Get USB devices
@@ -402,6 +417,94 @@ func getVendorName(d *Device) string {
 		}
 	}
 	return d.Vendor
+}
+
+const (
+	colorReset  = "\033[0m"
+	colorRed    = "\033[31m"
+	colorGreen  = "\033[32m"
+	colorYellow = "\033[33m"
+	colorDim    = "\033[2m"
+	colorBold   = "\033[1m"
+)
+
+func isTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// tailLogs streams live USB and Thunderbolt kernel log messages.
+// With -v it also includes debug-level entries.
+func tailLogs(verbose bool) error {
+	predicate := `subsystem BEGINSWITH "com.apple.iokit.IOUSB"` +
+		` OR subsystem BEGINSWITH "com.apple.driver.usb"` +
+		` OR subsystem CONTAINS[c] "thunderbolt"` +
+		` OR category CONTAINS[c] "thunderbolt"` +
+		` OR category CONTAINS[c] "usb"`
+
+	args := []string{"stream", "--predicate", predicate, "--info", "--style", "compact"}
+	if verbose {
+		args = append(args, "--debug")
+	}
+
+	cmd := exec.Command("log", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("failed to create pipe: %w", err)
+	}
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start log stream: %w", err)
+	}
+
+	var interrupted bool
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		interrupted = true
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+		}
+	}()
+
+	useColor := isTerminal()
+	fmt.Fprintln(os.Stderr, "Streaming USB/Thunderbolt logs... (Ctrl+C to stop)")
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 256*1024), 256*1024)
+	for scanner.Scan() {
+		fmt.Println(colorizeLogLine(scanner.Text(), useColor))
+	}
+
+	if err := cmd.Wait(); err != nil && !interrupted {
+		return err
+	}
+	return nil
+}
+
+func colorizeLogLine(line string, useColor bool) string {
+	if !useColor {
+		return line
+	}
+	lower := strings.ToLower(line)
+	switch {
+	case strings.Contains(line, " Fault ") || strings.Contains(line, "[Fault]"):
+		return colorBold + colorRed + line + colorReset
+	case strings.Contains(line, " Error ") || strings.Contains(line, "[Error]"):
+		return colorRed + line + colorReset
+	case strings.Contains(line, " Debug ") || strings.Contains(line, "[Debug]"):
+		return colorDim + line + colorReset
+	case strings.Contains(lower, "attach") || strings.Contains(lower, "connect"):
+		return colorGreen + line + colorReset
+	case strings.Contains(lower, "detach") || strings.Contains(lower, "disconnect"):
+		return colorYellow + line + colorReset
+	}
+	return line
 }
 
 func formatDevice(d *Device, verbose bool, parentVendor string) string {
