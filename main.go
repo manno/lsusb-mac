@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type Device struct {
@@ -32,6 +33,9 @@ type Device struct {
 func main() {
 	verbose := false
 	tailMode := false
+	rawTBMode := false
+	diagnoseMode := false
+	errorsOnly := false
 	for _, arg := range os.Args[1:] {
 		if arg == "-v" || arg == "--verbose" {
 			verbose = true
@@ -39,16 +43,44 @@ func main() {
 		if arg == "-t" || arg == "--tail" {
 			tailMode = true
 		}
+		if arg == "-r" || arg == "--raw-tb" {
+			rawTBMode = true
+		}
+		if arg == "-d" || arg == "--diagnose" {
+			diagnoseMode = true
+		}
+		if arg == "-e" || arg == "--errors-only" {
+			errorsOnly = true
+		}
 		if arg == "-h" || arg == "--help" {
-			fmt.Println("Usage: lsusb-mac [-v|--verbose] [-t|--tail]")
-			fmt.Println("  -v, --verbose  Show additional device details")
-			fmt.Println("  -t, --tail     Stream live USB/Thunderbolt kernel logs")
+			fmt.Println("Usage: lsusb-mac [-v|--verbose] [-t|--tail] [-r|--raw-tb] [-d|--diagnose] [-e|--errors-only]")
+			fmt.Println("  -v, --verbose     Show additional device details")
+			fmt.Println("  -t, --tail        Stream live USB/Thunderbolt kernel logs")
+			fmt.Println("  -e, --errors-only Show only errors/warnings (use with -t)")
+			fmt.Println("  -r, --raw-tb      Show raw Thunderbolt IOKit topology")
+			fmt.Println("  -d, --diagnose    Collect diagnostic data and create archive")
 			os.Exit(0)
 		}
 	}
 
 	if tailMode {
-		if err := tailLogs(verbose); err != nil {
+		if err := tailLogs(verbose, errorsOnly); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if rawTBMode {
+		if err := getRawThunderbolt(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if diagnoseMode {
+		if err := collectDiagnostics(); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -438,12 +470,12 @@ func isTerminal() bool {
 
 // tailLogs streams live USB and Thunderbolt kernel log messages.
 // With -v it also includes debug-level entries.
-func tailLogs(verbose bool) error {
-	predicate := `subsystem BEGINSWITH "com.apple.iokit.IOUSB"` +
-		` OR subsystem BEGINSWITH "com.apple.driver.usb"` +
-		` OR subsystem CONTAINS[c] "thunderbolt"` +
-		` OR category CONTAINS[c] "thunderbolt"` +
-		` OR category CONTAINS[c] "usb"`
+// With errorsOnly it filters to show only errors, warnings, and important events.
+func tailLogs(verbose bool, errorsOnly bool) error {
+	predicate := `senderImagePath CONTAINS "IOThunderbolt"` +
+		` OR senderImagePath CONTAINS "XHCI"` +
+		` OR senderImagePath CONTAINS "USB"` +
+		` OR (process == "kernel" AND (eventMessage CONTAINS "USB" OR eventMessage CONTAINS "Thunderbolt"))`
 
 	args := []string{"stream", "--predicate", predicate, "--info", "--style", "compact"}
 	if verbose {
@@ -473,25 +505,90 @@ func tailLogs(verbose bool) error {
 	}()
 
 	useColor := isTerminal()
-	fmt.Fprintln(os.Stderr, "Streaming USB/Thunderbolt logs... (Ctrl+C to stop)")
+	showCategories = errorsOnly
+	if errorsOnly {
+		fmt.Fprintln(os.Stderr, "Streaming USB/Thunderbolt logs (errors/warnings only)... (Ctrl+C to stop)")
+	} else {
+		fmt.Fprintln(os.Stderr, "Streaming USB/Thunderbolt logs... (Ctrl+C to stop)")
+	}
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 256*1024), 256*1024)
 	for scanner.Scan() {
-		fmt.Println(colorizeLogLine(scanner.Text(), useColor))
+		line := scanner.Text()
+		if errorsOnly && !isInterestingLogLine(line) {
+			continue
+		}
+		formatted := colorizeLogLine(line, useColor)
+		if errorsOnly && useColor {
+			category := categorizeError(line)
+			if category != "GENERAL" && isInterestingLogLine(line) {
+				formatted = fmt.Sprintf("[%s] %s", category, formatted)
+			}
+		}
+		fmt.Println(formatted)
 	}
 
 	if err := cmd.Wait(); err != nil && !interrupted {
 		return err
 	}
+
+	if errorsOnly && len(errorCounts) > 0 {
+		printErrorSummary()
+	}
+
 	return nil
 }
+
+type plugEvent struct {
+	timestamp string
+	isPlug    bool
+	port      string
+	errors    []string
+}
+
+type errorStats struct {
+	category string
+	count    int
+	example  string
+}
+
+var (
+	lastPlugEvent   *plugEvent
+	recentErrors    []string
+	maxRecentErrors = 10
+	errorCounts     = make(map[string]*errorStats)
+	showCategories  bool
+)
 
 func colorizeLogLine(line string, useColor bool) string {
 	if !useColor {
 		return line
 	}
 	lower := strings.ToLower(line)
+
+	if strings.Contains(lower, "plug = 1") || strings.Contains(lower, "cable is connected") {
+		detectPlugEvent(line, true)
+	} else if strings.Contains(lower, "plug = 0") || strings.Contains(lower, "cable") && strings.Contains(lower, "disconnect") {
+		detectPlugEvent(line, false)
+	}
+
+	if strings.Contains(line, " Fault ") || strings.Contains(line, "[Fault]") || strings.Contains(line, " Error ") || strings.Contains(line, "[Error]") {
+		trackError(line)
+		if showCategories {
+			category := categorizeError(line)
+			if stats, exists := errorCounts[category]; exists {
+				stats.count++
+			} else {
+				errorCounts[category] = &errorStats{
+					category: category,
+					count:    1,
+					example:  truncate(line, 100),
+				}
+			}
+		}
+	}
+
 	switch {
 	case strings.Contains(line, " Fault ") || strings.Contains(line, "[Fault]"):
 		return colorBold + colorRed + line + colorReset
@@ -499,12 +596,202 @@ func colorizeLogLine(line string, useColor bool) string {
 		return colorRed + line + colorReset
 	case strings.Contains(line, " Debug ") || strings.Contains(line, "[Debug]"):
 		return colorDim + line + colorReset
-	case strings.Contains(lower, "attach") || strings.Contains(lower, "connect"):
+	case strings.Contains(lower, "attach") || strings.Contains(lower, "connect") || strings.Contains(lower, "plug = 1"):
 		return colorGreen + line + colorReset
-	case strings.Contains(lower, "detach") || strings.Contains(lower, "disconnect"):
+	case strings.Contains(lower, "detach") || strings.Contains(lower, "disconnect") || strings.Contains(lower, "plug = 0"):
 		return colorYellow + line + colorReset
 	}
 	return line
+}
+
+func detectPlugEvent(line string, isPlug bool) {
+	timestamp := ""
+	if len(line) > 19 {
+		timestamp = line[:19]
+	}
+
+	port := ""
+	if idx := strings.Index(line, "port = "); idx >= 0 {
+		port = line[idx+7:]
+		if spaceIdx := strings.Index(port, " "); spaceIdx > 0 {
+			port = port[:spaceIdx]
+		}
+	}
+
+	if lastPlugEvent != nil && lastPlugEvent.isPlug != isPlug {
+		if len(recentErrors) > 0 {
+			fmt.Printf("\n%s━━━ %s on port %s - %d error(s) detected ━━━%s\n",
+				colorRed, map[bool]string{true: "UNPLUG", false: "PLUG"}[lastPlugEvent.isPlug],
+				lastPlugEvent.port, len(recentErrors), colorReset)
+			for _, err := range recentErrors {
+				fmt.Printf("  %s\n", err)
+			}
+			fmt.Println()
+		}
+		recentErrors = nil
+	}
+
+	lastPlugEvent = &plugEvent{
+		timestamp: timestamp,
+		isPlug:    isPlug,
+		port:      port,
+	}
+}
+
+func trackError(line string) {
+	recentErrors = append(recentErrors, line)
+	if len(recentErrors) > maxRecentErrors {
+		recentErrors = recentErrors[1:]
+	}
+}
+
+func isInterestingLogLine(line string) bool {
+	lower := strings.ToLower(line)
+
+	// Always show errors and faults
+	if strings.Contains(line, " Fault ") || strings.Contains(line, "[Fault]") ||
+		strings.Contains(line, " Error ") || strings.Contains(line, "[Error]") {
+		return true
+	}
+
+	// Show timeouts and failures
+	if strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") {
+		return true
+	}
+	if strings.Contains(lower, "fail") && !strings.Contains(lower, "failed to get") {
+		return true
+	}
+	if strings.Contains(lower, "unable to") || strings.Contains(lower, "cannot") ||
+		strings.Contains(lower, "could not") {
+		return true
+	}
+
+	// Show important status codes
+	if strings.Contains(line, "0xe00002") { // IOReturn errors
+		return true
+	}
+
+	// Show plug/unplug events
+	if strings.Contains(lower, "plug = 1") || strings.Contains(lower, "plug = 0") {
+		return true
+	}
+	if strings.Contains(lower, "cable is connected") || strings.Contains(lower, "cable") && strings.Contains(lower, "disconnect") {
+		return true
+	}
+
+	// Show enumeration failures
+	if strings.Contains(lower, "enumerat") && (strings.Contains(lower, "fail") || strings.Contains(lower, "error")) {
+		return true
+	}
+
+	// Show power state issues
+	if strings.Contains(lower, "power") && (strings.Contains(lower, "fail") || strings.Contains(lower, "timeout")) {
+		return true
+	}
+
+	// Show bandwidth allocation issues
+	if strings.Contains(lower, "bandwidth") && (strings.Contains(lower, "fail") || strings.Contains(lower, "reject")) {
+		return true
+	}
+
+	// Show device attach/detach
+	if strings.Contains(lower, "attach") || strings.Contains(lower, "detach") {
+		return true
+	}
+
+	// Show tunnel activation/deactivation
+	if strings.Contains(lower, "tunnel") && (strings.Contains(lower, "activ") || strings.Contains(lower, "deactiv")) {
+		return true
+	}
+
+	// Show link training issues
+	if strings.Contains(lower, "link") && (strings.Contains(lower, "train") || strings.Contains(lower, "down")) {
+		return true
+	}
+
+	// Show important state transitions
+	if strings.Contains(lower, "status:") || strings.Contains(lower, "state:") {
+		if strings.Contains(lower, "error") || strings.Contains(lower, "inactive") ||
+			strings.Contains(lower, "disconnect") || strings.Contains(lower, "reject") {
+			return true
+		}
+	}
+
+	return false
+}
+
+func categorizeError(line string) string {
+	lower := strings.ToLower(line)
+
+	if strings.Contains(lower, "enumerat") {
+		return "ENUMERATION"
+	}
+	if strings.Contains(lower, "bandwidth") || strings.Contains(lower, "allocat") {
+		return "BANDWIDTH"
+	}
+	if strings.Contains(lower, "power") {
+		return "POWER"
+	}
+	if strings.Contains(lower, "timeout") {
+		return "TIMEOUT"
+	}
+	if strings.Contains(lower, "tunnel") {
+		return "TUNNEL"
+	}
+	if strings.Contains(lower, "link") {
+		return "LINK"
+	}
+	if strings.Contains(lower, "pci") {
+		return "PCIE"
+	}
+	if strings.Contains(lower, "usb") {
+		return "USB"
+	}
+	if strings.Contains(lower, "thunderbolt") {
+		return "THUNDERBOLT"
+	}
+	return "GENERAL"
+}
+
+func truncate(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
+
+func printErrorSummary() {
+	fmt.Printf("\n%s━━━ Error Summary ━━━%s\n", colorBold, colorReset)
+
+	type catCount struct {
+		category string
+		count    int
+		example  string
+	}
+
+	var sorted []catCount
+	for _, stats := range errorCounts {
+		sorted = append(sorted, catCount{
+			category: stats.category,
+			count:    stats.count,
+			example:  stats.example,
+		})
+	}
+
+	// Sort by count descending
+	for i := 0; i < len(sorted); i++ {
+		for j := i + 1; j < len(sorted); j++ {
+			if sorted[j].count > sorted[i].count {
+				sorted[i], sorted[j] = sorted[j], sorted[i]
+			}
+		}
+	}
+
+	for _, cc := range sorted {
+		fmt.Printf("  %s%-12s%s: %d error(s)\n", colorYellow, cc.category, colorReset, cc.count)
+		fmt.Printf("    %s%s%s\n", colorDim, cc.example, colorReset)
+	}
+	fmt.Println()
 }
 
 func formatDevice(d *Device, verbose bool, parentVendor string) string {
@@ -570,4 +857,277 @@ func formatDevice(d *Device, verbose bool, parentVendor string) string {
 	}
 
 	return strings.Join(parts, " ")
+}
+
+func getRawThunderbolt() error {
+	var output []byte
+	var err error
+
+	for _, class := range []string{"IOThunderboltSwitchType5", "IOThunderboltSwitchType4"} {
+		cmd := exec.Command("ioreg", "-c", class, "-r", "-l", "-w", "0")
+		output, err = cmd.Output()
+		if err == nil && len(output) > 0 {
+			break
+		}
+	}
+
+	if err != nil || len(output) == 0 {
+		return fmt.Errorf("no Thunderbolt switches found")
+	}
+
+	return parseRawThunderbolt(output)
+}
+
+func parseRawThunderbolt(data []byte) error {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+
+	switchRe := regexp.MustCompile(`^[+\-o| ]+IO(Thunderbolt\w+)\s+<class IO(Thunderbolt\w+)`)
+	portRe := regexp.MustCompile(`^[+\-o| ]+IOThunderboltPort@(\w+)\s+<class IOThunderboltPort`)
+	propRe := regexp.MustCompile(`^\s*[|]?\s*[|]?\s*"([^"]+)"\s+=\s+(.+)$`)
+	openBraceRe := regexp.MustCompile(`^\s*[|]?\s*[|]?\s*\{\s*$`)
+	closeBraceRe := regexp.MustCompile(`^\s*[|]?\s*[|]?\s*\}\s*$`)
+
+	var currentSwitch map[string]string
+	var currentPort map[string]string
+	var ports []map[string]string
+	inSwitchProps := false
+	inPortProps := false
+	switchNum := 0
+
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		if matches := switchRe.FindStringSubmatch(line); matches != nil {
+			if currentSwitch != nil {
+				printSwitch(switchNum, currentSwitch, ports)
+			}
+			switchNum++
+			currentSwitch = make(map[string]string)
+			currentSwitch["class"] = matches[2]
+			ports = nil
+			inSwitchProps = false
+			inPortProps = false
+			continue
+		}
+
+		if matches := portRe.FindStringSubmatch(line); matches != nil {
+			if currentPort != nil {
+				ports = append(ports, currentPort)
+			}
+			currentPort = make(map[string]string)
+			currentPort["number"] = matches[1]
+			inSwitchProps = false
+			inPortProps = false
+			continue
+		}
+
+		if openBraceRe.MatchString(line) {
+			if currentPort != nil {
+				inPortProps = true
+				inSwitchProps = false
+			} else if currentSwitch != nil {
+				inSwitchProps = true
+				inPortProps = false
+			}
+			continue
+		}
+
+		if closeBraceRe.MatchString(line) {
+			if inPortProps && currentPort != nil {
+				ports = append(ports, currentPort)
+				currentPort = nil
+			}
+			inSwitchProps = false
+			inPortProps = false
+			continue
+		}
+
+		if (inSwitchProps || inPortProps) && strings.Contains(line, "=") {
+			if matches := propRe.FindStringSubmatch(line); matches != nil {
+				key := matches[1]
+				value := strings.Trim(matches[2], `"`)
+
+				if inSwitchProps && currentSwitch != nil {
+					switch key {
+					case "Device Vendor Name", "Device Model Name", "Firmware Version", "UID", "Router ID", "Depth":
+						currentSwitch[key] = value
+					}
+				}
+
+				if inPortProps && currentPort != nil {
+					switch key {
+					case "Port Number", "Adapter Type", "Current Link Width", "Target Link Width",
+						"Supported Link Width", "Lane", "TRM Transport Active 0", "TRM Transport Active 1",
+						"Maximum Bandwidth Allocated", "Required Bandwidth Allocated", "Description":
+						currentPort[key] = value
+					}
+				}
+			}
+		}
+	}
+
+	if currentPort != nil {
+		ports = append(ports, currentPort)
+	}
+
+	if currentSwitch != nil {
+		printSwitch(switchNum, currentSwitch, ports)
+	}
+
+	return scanner.Err()
+}
+
+func printSwitch(num int, sw map[string]string, ports []map[string]string) {
+	if num > 0 {
+		fmt.Println()
+	}
+	fmt.Printf("Switch %d (%s):\n", num, sw["class"])
+	if vendor := sw["Device Vendor Name"]; vendor != "" {
+		fmt.Printf("  Vendor: %s\n", vendor)
+	}
+	if model := sw["Device Model Name"]; model != "" {
+		fmt.Printf("  Model: %s\n", model)
+	}
+	if fw := sw["Firmware Version"]; fw != "" {
+		fmt.Printf("  Firmware: %s\n", fw)
+	}
+	if uid := sw["UID"]; uid != "" {
+		fmt.Printf("  UID: %s\n", uid)
+	}
+	if router := sw["Router ID"]; router != "" {
+		fmt.Printf("  Router ID: %s\n", router)
+	}
+	if depth := sw["Depth"]; depth != "" {
+		fmt.Printf("  Depth: %s\n", depth)
+	}
+
+	for _, port := range ports {
+		printPort(port)
+	}
+}
+
+func printPort(port map[string]string) {
+	portNum := port["number"]
+	fmt.Printf("  Port %s:\n", portNum)
+
+	if desc := port["Description"]; desc != "" {
+		fmt.Printf("    Description: %s\n", desc)
+	}
+	if adapter := port["Adapter Type"]; adapter != "" {
+		fmt.Printf("    Adapter Type: %s\n", adapter)
+	}
+
+	active := port["TRM Transport Active 0"] == "Yes" || port["TRM Transport Active 1"] == "Yes"
+	if port["TRM Transport Active 0"] != "" || port["TRM Transport Active 1"] != "" {
+		status := "Inactive"
+		if active {
+			status = "Active"
+		}
+		fmt.Printf("    Status: %s", status)
+		if port["TRM Transport Active 0"] == "Yes" {
+			fmt.Printf(" (Lane 0)")
+		}
+		if port["TRM Transport Active 1"] == "Yes" {
+			fmt.Printf(" (Lane 1)")
+		}
+		fmt.Println()
+	}
+
+	if cur := port["Current Link Width"]; cur != "" {
+		fmt.Printf("    Link Width: %s", cur)
+		if target := port["Target Link Width"]; target != "" && target != cur {
+			fmt.Printf(" (target: %s)", target)
+		}
+		if supported := port["Supported Link Width"]; supported != "" {
+			fmt.Printf(" (max: %s)", supported)
+		}
+		fmt.Println()
+	}
+
+	if lane := port["Lane"]; lane != "" {
+		fmt.Printf("    Lane: %s\n", lane)
+	}
+
+	if maxBW := port["Maximum Bandwidth Allocated"]; maxBW != "" && maxBW != "0" {
+		fmt.Printf("    Max Bandwidth: %s Gb/s\n", maxBW)
+	}
+	if reqBW := port["Required Bandwidth Allocated"]; reqBW != "" && reqBW != "0" {
+		fmt.Printf("    Required Bandwidth: %s Gb/s\n", reqBW)
+	}
+}
+
+func collectDiagnostics() error {
+	timestamp := fmt.Sprintf("%d", time.Now().Unix())
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("failed to get home directory: %w", err)
+	}
+
+	diagDir := homeDir + "/lsusb-mac-diagnostics-" + timestamp
+	if err := os.MkdirAll(diagDir, 0755); err != nil {
+		return fmt.Errorf("failed to create diagnostics directory: %w", err)
+	}
+
+	fmt.Printf("Collecting diagnostics to %s...\n", diagDir)
+
+	tasks := []struct {
+		name    string
+		command []string
+		output  string
+	}{
+		{"USB/TB device list", []string{"sh", "-c", os.Args[0] + " > " + diagDir + "/devices.txt"}, ""},
+		{"USB/TB device list (verbose)", []string{"sh", "-c", os.Args[0] + " -v > " + diagDir + "/devices-verbose.txt"}, ""},
+		{"Raw Thunderbolt topology", []string{"sh", "-c", os.Args[0] + " -r > " + diagDir + "/raw-thunderbolt.txt"}, ""},
+		{"IOKit registry", []string{"ioreg", "-l", "-w", "0"}, diagDir + "/ioreg.txt"},
+		{"Kernel extensions", []string{"sh", "-c", "kextstat | grep -i thunderbolt"}, diagDir + "/kextstat-thunderbolt.txt"},
+		{"System log (2h)", []string{"log", "show", "--last", "2h", "--style", "syslog"}, diagDir + "/system-log-2h.txt"},
+		{"Sleep/Wake log (7d)", []string{"log", "show", "--predicate", "eventMessage CONTAINS \"Sleep\" OR eventMessage CONTAINS \"Wake\"", "--last", "7d"}, diagDir + "/sleepwake-7d.txt"},
+	}
+
+	for i, task := range tasks {
+		fmt.Printf("[%d/%d] Collecting %s...\n", i+1, len(tasks), task.name)
+
+		var cmd *exec.Cmd
+		if len(task.command) == 1 {
+			cmd = exec.Command(task.command[0])
+		} else if len(task.command) == 2 {
+			cmd = exec.Command(task.command[0], task.command[1])
+		} else {
+			cmd = exec.Command(task.command[0], task.command[1:]...)
+		}
+
+		output, err := cmd.CombinedOutput()
+		if err != nil && len(output) == 0 {
+			fmt.Printf("  Warning: %s failed: %v\n", task.name, err)
+			continue
+		}
+
+		outputFile := task.output
+		if outputFile == "" {
+			continue
+		}
+
+		if err := os.WriteFile(outputFile, output, 0644); err != nil {
+			fmt.Printf("  Warning: failed to write %s: %v\n", task.name, err)
+		}
+	}
+
+	archiveName := diagDir + ".tar.gz"
+	fmt.Printf("\nCreating archive %s...\n", archiveName)
+
+	cmd := exec.Command("tar", "-czf", archiveName, "-C", homeDir, diagDir[len(homeDir)+1:])
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to create archive: %w", err)
+	}
+
+	if err := os.RemoveAll(diagDir); err != nil {
+		fmt.Printf("Warning: failed to remove temporary directory: %v\n", err)
+	}
+
+	fmt.Printf("\nDiagnostics collected successfully!\n")
+	fmt.Printf("Archive: %s\n", archiveName)
+	fmt.Printf("\nYou can share this archive for troubleshooting.\n")
+
+	return nil
 }
